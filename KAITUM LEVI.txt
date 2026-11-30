@@ -5116,6 +5116,35 @@ function TurnBoatPrimTowards(prim, targetPos)
     local pos = prim.Position
     prim.CFrame = CFrame.lookAt(pos, Vector3.new(targetPos.X, pos.Y, targetPos.Z))
 end
+-- Mantiene el corazon cerca del barco mientras se lleva a Tiki. Si se queda
+-- atras o se engancha en una isla, lo devuelve a la popa para no perderlo y
+-- para que la cuerda no frene el barco.
+local function KeepHeartTowed(seat, MaxDist)
+    if not seat or not seat.Parent then return false end
+    local Map = workspace:FindFirstChild("Map")
+    local Heart = Map and Map:FindFirstChild("FrozenHeart")
+    local hp = Heart and GetHeartPos(Heart)
+    if not hp then return false end
+    MaxDist = MaxDist or 500
+    local boatPos = seat.Position
+    if Vector3.new(hp.X - boatPos.X, 0, hp.Z - boatPos.Z).Magnitude <= MaxDist then
+        return false
+    end
+    local part = HeartPosCache.part
+    if not part or not part.Parent then return false end
+    local look = seat.CFrame.LookVector * Vector3.new(1, 0, 1)
+    if look.Magnitude < 0.01 then
+        look = Vector3.new(0, 0, -1)
+    else
+        look = look.Unit
+    end
+    local dest = Vector3.new(boatPos.X, boatPos.Y, boatPos.Z) - look * 80
+    return pcall(function()
+        part.AssemblyLinearVelocity = Vector3.zero
+        part.AssemblyAngularVelocity = Vector3.zero
+        part.CFrame = CFrame.new(dest) * (part.CFrame - part.CFrame.Position)
+    end)
+end
 local function SailToCF(seat, TargetCF, Speed, HeartCheck)
     Speed = Speed or _G.BoatSpeed or 250
     local TargetPos = TargetCF.Position
@@ -5163,6 +5192,7 @@ local function SailToCF(seat, TargetCF, Speed, HeartCheck)
         end
         if HeartCheck and os.clock() - LastHeartCheckAt >= 1 then
             LastHeartCheckAt = os.clock()
+            KeepHeartTowed(seat, 500)
             if not HeartCheck(seat) then
                 break
             end
@@ -5268,7 +5298,9 @@ local function SailToCF(seat, TargetCF, Speed, HeartCheck)
     return Arrived
 end
 function ReturnTiki(Speed)
-    Speed = Speed or _G.BoatSpeed or 180
+    -- Regreso con el corazon: siempre rapido. Antes usaba 180/200 y el
+    -- remolque se hacia eterno, ademas de que el corazon se quedaba atras.
+    Speed = math.clamp(math.max(tonumber(Speed) or 0, tonumber(_G.BoatSpeed) or 0, 420), 50, 500)
     local boat = GetOwnBoat()
     if not boat then
         print("[ReturnTiki] sin barco")
@@ -5745,12 +5777,14 @@ local function HeartFinishPhase()
                     local bL = GetOwnBoat()
                     local sL = bL and bL:FindFirstChild("VehicleSeat")
                     if sL and IsSittingOn(sL) then
-                        local _, hrpL = GetCharacterParts()
-                        if hrpL then
-                            hrpL.CFrame = CFrame.new(TikiReturnCF.Position.X, hrpL.Position.Y, TikiReturnCF.Position.Z) * (hrpL.CFrame - hrpL.CFrame.Position)
-                        end
-                        sL.ThrottleFloat = 1
-                        sL.SteerFloat = 0
+                        -- Ya estamos en Tiki: el barco se queda quieto. Antes
+                        -- seguia con ThrottleFloat = 1 y arrastraba el corazon
+                        -- fuera de la zona, por eso a veces se bugeaba.
+                        sL.Throttle, sL.ThrottleFloat = 0, 0
+                        sL.Steer, sL.SteerFloat = 0, 0
+                        sL.AssemblyLinearVelocity = Vector3.zero
+                        sL.AssemblyAngularVelocity = Vector3.zero
+                        KeepHeartTowed(sL, 120)
                     end
                 end)
                 task.wait(0.2)
@@ -8308,15 +8342,10 @@ local function CraftStep(quality)
         cap = 10
     end
     if cap > 0 and CraftQualityList.GetInventoryCount(Etc, targetKey) >= cap then
-        local full = TranslateStatus(targetLabel .. ": stacks full (" .. cap .. ")")
-        -- Pila llena: apaga Auto Craft en vez de reintentar cada 5 segundos.
-        _G.AutoCraftScrolls = false
-        SaveConfig()
-        if _G.Abyss_AutoCraftScrollsToggle then
-            pcall(function()
-                _G.Abyss_AutoCraftScrollsToggle:SetValue(false)
-            end)
-        end
+        local full = TranslateStatus(targetLabel .. ": pila llena (" .. cap .. "), esperando espacio")
+        -- Farm AFK 24/7: la pila llena NO apaga Auto Craft. El toggle sigue
+        -- encendido y este mismo bucle (cada 5 s) reintenta solo cuando el
+        -- inventario vuelva a tener espacio.
         CraftQualityList.StopReason = full
         return full
     end
