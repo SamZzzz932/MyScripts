@@ -4319,11 +4319,17 @@ _G.Abyss_ResetCharacterAtTiki = function(reason, force)
     if _G.Abyss_Resetting then
         return
     end
-    if _G.Abyss_LeviathanPresent() then
+    -- Si el personaje esta muerto hay que reaparecer SI o SI: los avisos de
+    -- "Leviathan/corazon presente" y "cerca del vendedor" solo valen con vida.
+    -- Antes, morir con el corazon en el agua o cerca del vendedor dejaba la
+    -- cuenta tirada para siempre sin reset.
+    local _, _, humStart = GetCharacterParts()
+    local SelfAlive = humStart ~= nil and humStart.Health > 0
+    if SelfAlive and _G.Abyss_LeviathanPresent() then
         SetStatus("Leviathan, puerta o corazón presentes: no reinicio")
         return
     end
-    if not force and _G.Abyss_NearBoatDealer() then
+    if SelfAlive and not force and _G.Abyss_NearBoatDealer() then
         SetStatus("Cerca del vendedor de barcos: compro barco sin reiniciar")
         return
     end
@@ -4346,7 +4352,7 @@ _G.Abyss_ResetCharacterAtTiki = function(reason, force)
             SetStatus(reason .. ": esperando a terminar el evento marino")
             task.wait(1)
         end
-        if _G.Abyss_LeviathanPresent() then
+        if SelfAlive and _G.Abyss_LeviathanPresent() then
             SetStatus("Leviathan, puerta o corazón presentes: no reinicio")
             return
         end
@@ -4361,7 +4367,7 @@ _G.Abyss_ResetCharacterAtTiki = function(reason, force)
             end)
             task.wait(0.2)
         end
-        if _G.Abyss_LeviathanPresent() then
+        if SelfAlive and _G.Abyss_LeviathanPresent() then
             SetStatus("Leviathan, puerta o corazón presentes: no reinicio")
             return
         end
@@ -4378,22 +4384,23 @@ _G.Abyss_ResetCharacterAtTiki = function(reason, force)
         local Respawned = false
         while os.clock() < Deadline do
             local CharNow, h, hm = GetCharacterParts()
-            if CharNow and h and hm and hm.Health > 0 then
-                if CharNow ~= CharBefore then
+            if CharNow and h and hm then
+                if hm.Health > 0 and CharNow ~= CharBefore then
                     Respawned = true
                     break
                 end
-                if os.clock() - LastKillTry > 3 and KillTries < 3 then
+                if os.clock() - LastKillTry > 3 and KillTries < 4 then
                     KillTries = KillTries + 1
                     LastKillTry = os.clock()
                     pcall(function()
-                        hm.Health = 0
-                    end)
-                    if KillTries >= 2 and CharNow.BreakJoints then
-                        pcall(function()
+                        if hm.Health > 0 then
+                            hm.Health = 0
+                        elseif CharNow.BreakJoints then
+                            -- Muerto pero sin reaparecer (bug del servidor o
+                            -- del asiento): forzamos el ciclo de respawn.
                             CharNow:BreakJoints()
-                        end)
-                    end
+                        end
+                    end)
                 end
             end
             task.wait(0.2)
@@ -4415,12 +4422,18 @@ _G.Abyss_ResetCharacterAtTiki = function(reason, force)
     end
 end
 _G.Abyss_StartBoatDeadMonitor = function()
-    if _G.Abyss_BoatDeadMonitorRunning then
+    -- Si el flag quedo pegado de una ejecucion anterior (o el monitor se
+    -- colgo), se libera para poder arrancar uno nuevo.
+    if _G.Abyss_BoatDeadMonitorRunning
+        and _G.Abyss_BoatDeadMonitorAt
+        and os.clock() - _G.Abyss_BoatDeadMonitorAt < 10 then
         return
     end
     _G.Abyss_BoatDeadMonitorRunning = true
+    _G.Abyss_BoatDeadMonitorAt = os.clock()
     _G.Abyss_ResetFailed = nil
     task.spawn(function()
+        local bodyOk, bodyErr = pcall(function()
         local StartAt = os.clock()
         local SawRealBoat = false
         local BoatGoneSince = nil
@@ -4429,10 +4442,12 @@ _G.Abyss_StartBoatDeadMonitor = function()
         local CaptainDownSince = nil
         local CaptainDeathFollowed = false
         local ShortCrewSince = nil
+        local DeadSince = nil
         local CaptainDeathReason = "Capitán muerto"
         local TEAMMATE_RANGE = 5000
         local TEAMMATE_WANTED = 4
         while _G.AutoLeviathanFull do
+            _G.Abyss_BoatDeadMonitorAt = os.clock()
             if _G.Abyss_Resetting and _G.Abyss_ResetStartedAt
                 and os.clock() - _G.Abyss_ResetStartedAt > 200 then
                 _G.Abyss_Resetting = false
@@ -4446,6 +4461,17 @@ _G.Abyss_StartBoatDeadMonitor = function()
                 local target = isCaptain and LocalPlayer or Players:FindFirstChild(_G.FollowTarget)
                 local _, hrpSelf, humSelf = GetCharacterParts()
                 local SelfAlive = humSelf ~= nil and humSelf.Health > 0
+                -- Rescate por muerte: si el personaje ya murio y el respawn
+                -- automatico no llega, forzamos el reinicio. Funciona para
+                -- capitan y seguidores aunque no haya capitan valido.
+                if humSelf and not SelfAlive and not _G.Abyss_Resetting then
+                    DeadSince = DeadSince or os.clock()
+                    if os.clock() - DeadSince >= 8 then
+                        Trigger = "Personaje muerto"
+                    end
+                else
+                    DeadSince = nil
+                end
                 if target then
                     local Boats = OwnedBoatsOf(target)
                     if #Boats > 0 then
@@ -4508,17 +4534,20 @@ _G.Abyss_StartBoatDeadMonitor = function()
                         end
                     end
                 end
-                if Trigger and _G.Abyss_LeviathanPresent and _G.Abyss_LeviathanPresent() then
+                if Trigger and SelfAlive and _G.Abyss_LeviathanPresent and _G.Abyss_LeviathanPresent() then
                     Trigger = nil
                 end
-                if Trigger and _G.Abyss_NearBoatDealer and _G.Abyss_NearBoatDealer() then
+                if Trigger and SelfAlive and _G.Abyss_NearBoatDealer and _G.Abyss_NearBoatDealer() then
                     Trigger = nil
                 end
                 if Trigger and _G.Abyss_Resetting then
                     Trigger = nil
                 end
                 if Trigger then
-                    local Cooldown = _G.Abyss_ResetFailed and 25 or 120
+                    -- Si el personaje esta muerto, reintentar pronto; con vida
+                    -- se mantiene el enfriamiento largo para no interrumpir.
+                    local Cooldown = _G.Abyss_ResetFailed and 25
+                        or ((not SelfAlive) and 20 or 120)
                     if os.clock() - LastResetAt < Cooldown then
                         _G.Abyss_BoatDeadArmed = true
                     elseif _G.Abyss_BoatDeadArmed and os.clock() - StartAt > 8 then
@@ -4549,9 +4578,29 @@ _G.Abyss_StartBoatDeadMonitor = function()
             end
             task.wait(0.5)
         end
+        end)
         _G.Abyss_BoatDeadMonitorRunning = false
+        _G.Abyss_BoatDeadMonitorAt = nil
+        if not bodyOk then
+            print("[Abyss] Monitor de resets se detuvo: " .. tostring(bodyErr))
+        end
     end)
 end
+-- Vigilante: si el monitor se cae, se cuelga o nunca arranco con la config,
+-- lo relanza.
+task.spawn(function()
+    while true do
+        task.wait(5)
+        local Stale = _G.Abyss_BoatDeadMonitorRunning
+            and (not _G.Abyss_BoatDeadMonitorAt
+                or os.clock() - _G.Abyss_BoatDeadMonitorAt > 15)
+        if _G.AutoLeviathanFull and _G.RespawnRebuy
+            and (not _G.Abyss_BoatDeadMonitorRunning or Stale)
+            and _G.Abyss_StartBoatDeadMonitor then
+            _G.Abyss_StartBoatDeadMonitor()
+        end
+    end
+end)
 do
 local RecoverLock = { running = false, tries = 0, since = 0 }
 local function RecoverPositionLock(reason)
@@ -5777,14 +5826,28 @@ local function HeartFinishPhase()
                     local bL = GetOwnBoat()
                     local sL = bL and bL:FindFirstChild("VehicleSeat")
                     if sL and IsSittingOn(sL) then
-                        -- Ya estamos en Tiki: el barco se queda quieto. Antes
-                        -- seguia con ThrottleFloat = 1 y arrastraba el corazon
-                        -- fuera de la zona, por eso a veces se bugeaba.
+                        -- Ya estamos en Tiki: mantener barco fijo en el punto de
+                        -- entrega. Antes se movia/salia y el corazon se sacaba
+                        -- de la zona, por eso Tiki no lo registraba.
                         sL.Throttle, sL.ThrottleFloat = 0, 0
                         sL.Steer, sL.SteerFloat = 0, 0
                         sL.AssemblyLinearVelocity = Vector3.zero
                         sL.AssemblyAngularVelocity = Vector3.zero
-                        KeepHeartTowed(sL, 120)
+                        sL.CFrame = TikiReturnCF
+                        -- Si el corazon se alejo, traerlo AL PUNTO DE TIKI
+                        -- (no detras del barco: eso lo sacaba de la zona).
+                        local MapH = workspace:FindFirstChild("Map")
+                        local HeartH = MapH and MapH:FindFirstChild("FrozenHeart")
+                        local hpH = HeartH and GetHeartPos(HeartH)
+                        local partH = HeartPosCache.part
+                        if hpH and partH and partH.Parent then
+                            local distH = Vector3.new(hpH.X - TikiReturnCF.Position.X, 0, hpH.Z - TikiReturnCF.Position.Z).Magnitude
+                            if distH > 120 then
+                                partH.AssemblyLinearVelocity = Vector3.zero
+                                partH.AssemblyAngularVelocity = Vector3.zero
+                                partH.CFrame = CFrame.new(TikiReturnCF.Position) * (partH.CFrame - partH.CFrame.Position)
+                            end
+                        end
                     end
                 end)
                 task.wait(0.2)
@@ -5823,6 +5886,22 @@ local function HeartFinishPhase()
             HeartLockDone = true
             SetStatus("El barco desapareció: compro uno nuevo sin esperar el corazón")
             break
+        end
+        -- Con el barco ya en Tiki, seguir empujando el corazon al punto de
+        -- entrega por si la cuerda/arpón lo dejo fuera de la zona.
+        if Returned and Heart and not HeartGone then
+            pcall(function()
+                local hpW = GetHeartPos(Heart)
+                local partW = HeartPosCache.part
+                if hpW and partW and partW.Parent then
+                    local distW = Vector3.new(hpW.X - TikiReturnCF.Position.X, 0, hpW.Z - TikiReturnCF.Position.Z).Magnitude
+                    if distW > 120 then
+                        partW.AssemblyLinearVelocity = Vector3.zero
+                        partW.AssemblyAngularVelocity = Vector3.zero
+                        partW.CFrame = CFrame.new(TikiReturnCF.Position) * (partW.CFrame - partW.CFrame.Position)
+                    end
+                end
+            end)
         end
         if _G.ReturnMode == "Home" and NavigationOwner == "home-return" then
             SetStatus(IsAtTikiSpawn()
@@ -12806,6 +12885,10 @@ task.defer(function()
             StartFollower()
         end
         StatusText = T("status.on") .. " (" .. ModeDisplay() .. ")"
+        _G.Abyss_BoatDeadArmed = true
+        if _G.Abyss_StartBoatDeadMonitor then
+            _G.Abyss_StartBoatDeadMonitor()
+        end
     end
     if _G.SoloSeaFarm and _G.Abyss_AutoFullToggle and _G.Abyss_AutoFullToggle.Lock then
         pcall(function()
